@@ -361,6 +361,7 @@ var EMBEDDED=EMB.indexOf("KOROBYCH-MOB1")===0;      // файл с данным�
 var DATAKEY="korobych_mob_data_v1";
 var RAW=EMBEDDED?EMB:"";
 if(!EMBEDDED){try{RAW=localStorage.getItem(DATAKEY)||"";}catch(e){RAW="";}}
+RAW=String(RAW).replace(/^\uFEFF/,"").replace(/\r/g,"").trim();
 var IS_IOS=/iPhone|iPad|iPod/.test(navigator.userAgent)||(navigator.platform==="MacIntel"&&navigator.maxTouchPoints>1);
 var STANDALONE=(window.matchMedia&&matchMedia("(display-mode: standalone)").matches)||navigator.standalone===true;
 if(!EMBEDDED&&"serviceWorker" in navigator&&/^https?:$/.test(location.protocol))navigator.serviceWorker.register("sw.js").catch(function(){});
@@ -432,21 +433,31 @@ function lockScreen(msg){
   pin.onkeydown=function(e){if(e.key==="Enter")unlock();};
   $("#go").onclick=unlock;
 }
-function loadDataFile(){
-  var inp=document.createElement("input");inp.type="file";
-  inp.onchange=function(){var f=inp.files&&inp.files[0];if(!f)return;var r=new FileReader();
-    r.onload=function(){var t=String(r.result||"").trim();
-      if(t.indexOf("KOROBYCH-MOB1")!==0){lockScreen("Это не файл данных Коробыча. Нужен файл «Коробыч данные … .txt».");return;}
-      try{localStorage.setItem(DATAKEY,t);}catch(e){}
-      RAW=t;D=null;KEY=null;PIN_CACHE=null;IDX=null;lockScreen("Данные загружены ✔ Введите PIN");};
-    r.readAsText(f,"utf-8");};
+// выбор файла: поле должно быть на странице - иначе Safari на iPhone не сообщает о выбранном файле
+function pickFile(accept,capture,cb){
+  var inp=document.createElement("input");inp.type="file";if(accept)inp.accept=accept;if(capture)inp.setAttribute("capture",capture);
+  inp.style.cssText="position:fixed;left:-1000px;top:0;width:1px;height:1px;opacity:0";
+  document.body.appendChild(inp);
+  var done=false;function go(){if(done)return;var f=inp.files&&inp.files[0];if(!f)return;done=true;setTimeout(function(){inp.remove();},1000);cb(f);}
+  inp.addEventListener("change",go);inp.addEventListener("input",go);
   inp.click();
+}
+function cleanRaw(t){return String(t||"").replace(/^\uFEFF/,"").replace(/\r/g,"").trim();}
+function loadDataFile(){
+  pickFile("",null,function(f){
+    var r=new FileReader();
+    r.onerror=function(){lockScreen("Не удалось прочитать файл. Сохраните его в «Файлы» и выберите оттуда.");};
+    r.onload=function(){var t=cleanRaw(r.result);
+      if(t.indexOf("KOROBYCH-MOB1")!==0){lockScreen("Это не файл данных Коробыча («"+f.name+"»). Нужен файл «Коробыч данные … .txt» из папки «Файлы данных для приложения».");return;}
+      var saved=true;try{localStorage.setItem(DATAKEY,t);}catch(e){saved=false;}
+      RAW=t;D=null;KEY=null;PIN_CACHE=null;IDX=null;lockScreen(saved?"Данные загружены ✔ Введите PIN":"Данные открыты, но телефон не дал их сохранить — после закрытия загрузите файл снова. Введите PIN");};
+    r.readAsText(f,"utf-8");});
 }
 function unlock(){
   var pin=$("#pin").value.trim();if(!pin){$("#err").textContent="Введите PIN";return;}
   $("#err").textContent="Проверяю…";
   setTimeout(function(){
-    var p=RAW.split("\n");SALT=p[1];var k=deriveKey(pin,SALT);
+    var p=RAW.split("\n").map(function(x){return x.trim();});SALT=p[1];var k=deriveKey(pin,SALT);
     if(checkOf(k)!==p[2]){$("#err").textContent="Неверный PIN. Коробыч не пустит 🙅";$("#pin").value="";return;}
     try{D=JSON.parse(new TextDecoder().decode(xorStream(k,b64dec(p.slice(3).join("")))));}catch(e){$("#err").textContent="Файл повреждён: "+e.message;return;}
     KEY=k;prepare();loadDrafts();render();
@@ -739,12 +750,10 @@ function photoSheet(d){
     '<div class="hint" style="margin-top:6px">Фото уйдёт на компьютер со следующей отправкой. Коробыч сохранит его в папку рядом с документами этого вида.</div><div id="phmsg" class="hint" style="color:var(--red)"></div>');
   md.querySelectorAll("[data-rm]").forEach(function(b){b.onclick=function(){ph.splice(+b.dataset.rm,1);lsSet(phKey(d.id),ph);md.remove();photoSheet(d);};});
   md.querySelector("#phadd").onclick=function(){
-    var inp=document.createElement("input");inp.type="file";inp.accept="image/*";inp.setAttribute("capture","environment");
-    inp.onchange=function(){var f=inp.files&&inp.files[0];if(!f)return;
+    pickFile("image/*",null,function(f){
       shrink(f,function(u){if(!u){md.querySelector("#phmsg").textContent="Не удалось прочитать фото.";return;}
         ph.push(u);if(!lsSet(phKey(d.id),ph)){ph.pop();md.querySelector("#phmsg").textContent="Память телефона для Коробыча заполнена. Отправьте документы на компьютер и уберите оформленные.";return;}
-        d.photoNew=true;saveDrafts();md.remove();photoSheet(d);toast("Фото добавлено 📷");});};
-    inp.click();};
+        d.photoNew=true;saveDrafts();md.remove();photoSheet(d);toast("Фото добавлено 📷");});});};
 }
 function firstStock(){return D.mode==="ППД"?"ППД":"СВО";}
 function newDoc(typ){
