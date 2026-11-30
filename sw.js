@@ -1,6 +1,6 @@
 // Коробыч: приложение хранится в телефоне и работает без интернета.
 // При изменении файлов приложения увеличьте номер версии.
-var VER = "korobych-v2";
+var VER = "korobych-v4";
 var FILES = ["./", "index.html", "manifest.webmanifest", "icon-180.png", "icon-192.png", "icon-512.png"];
 self.addEventListener("install", function (e) {
   e.waitUntil(caches.open(VER).then(function (c) { return c.addAll(FILES); }).then(function () { return self.skipWaiting(); }));
