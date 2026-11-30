@@ -98,6 +98,218 @@ h3{margin:4px 4px 8px;font-size:15px;color:var(--navy)}
 <div id="app"></div>
 <script id="kd" type="text/plain">__KOROBYCH_DATA__</script>
 <script>
+// ================= Бланки на телефоне: ТН и РВ (Excel), наряд (Word) - по шаблонам Коробыча =================
+var DocGen=(function(){
+"use strict";
+// ---------- ZIP ----------
+var CRC=null;
+function crc32(b){if(!CRC){CRC=new Uint32Array(256);for(var n=0;n<256;n++){var c=n;for(var k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;CRC[n]=c>>>0;}}
+  var x=0xFFFFFFFF;for(var i=0;i<b.length;i++)x=CRC[(x^b[i])&255]^(x>>>8);return(x^0xFFFFFFFF)>>>0;}
+function u16(b,o){return b[o]|(b[o+1]<<8);}
+function u32(b,o){return(b[o]|(b[o+1]<<8)|(b[o+2]<<16)|(b[o+3]<<24))>>>0;}
+function inflate(data){
+  var ds=new DecompressionStream("deflate-raw");
+  return new Response(new Blob([data]).stream().pipeThrough(ds)).arrayBuffer().then(function(a){return new Uint8Array(a);});
+}
+function unzip(b){
+  var e=b.length-22;while(e>=0&&u32(b,e)!==0x06054b50)e--;
+  if(e<0)return Promise.reject(new Error("шаблон повреждён"));
+  var n=u16(b,e+10),p=u32(b,e+16),list=[];
+  for(var i=0;i<n;i++){
+    var meth=u16(b,p+10),csz=u32(b,p+20),nl=u16(b,p+28),xl=u16(b,p+30),cl=u16(b,p+32),lo=u32(b,p+42);
+    var name=new TextDecoder().decode(b.subarray(p+46,p+46+nl));
+    var dataAt=lo+30+u16(b,lo+26)+u16(b,lo+28);
+    list.push({name:name,meth:meth,raw:b.subarray(dataAt,dataAt+csz)});
+    p+=46+nl+xl+cl;
+  }
+  return Promise.all(list.map(function(f){return f.meth===0?Promise.resolve(f.raw.slice()):inflate(f.raw);})).then(function(arr){
+    var files={},order=[];list.forEach(function(f,i){files[f.name]=arr[i];order.push(f.name);});return{files:files,order:order};});
+}
+function zip(z){
+  var parts=[],cd=[],off=0,enc=new TextEncoder();
+  z.order.forEach(function(name){
+    var d=z.files[name],nm=enc.encode(name),crc=crc32(d);
+    var h=new Uint8Array(30+nm.length),v=new DataView(h.buffer);
+    v.setUint32(0,0x04034b50,true);v.setUint16(4,20,true);v.setUint16(6,0x0800,true);v.setUint16(8,0,true);
+    v.setUint16(10,0,true);v.setUint16(12,0x21,true);v.setUint32(14,crc,true);v.setUint32(18,d.length,true);v.setUint32(22,d.length,true);
+    v.setUint16(26,nm.length,true);h.set(nm,30);parts.push(h,d);
+    var c=new Uint8Array(46+nm.length),w=new DataView(c.buffer);
+    w.setUint32(0,0x02014b50,true);w.setUint16(4,20,true);w.setUint16(6,20,true);w.setUint16(8,0x0800,true);w.setUint16(10,0,true);
+    w.setUint16(12,0,true);w.setUint16(14,0x21,true);w.setUint32(16,crc,true);w.setUint32(20,d.length,true);w.setUint32(24,d.length,true);
+    w.setUint16(28,nm.length,true);w.setUint32(42,off,true);c.set(nm,46);cd.push(c);
+    off+=h.length+d.length;
+  });
+  var cdl=cd.reduce(function(s,c){return s+c.length;},0),end=new Uint8Array(22),ev=new DataView(end.buffer);
+  ev.setUint32(0,0x06054b50,true);ev.setUint16(8,cd.length,true);ev.setUint16(10,cd.length,true);ev.setUint32(12,cdl,true);ev.setUint32(16,off,true);
+  var all=parts.concat(cd,[end]),len=all.reduce(function(s,a){return s+a.length;},0),out=new Uint8Array(len),o=0;
+  all.forEach(function(a){out.set(a,o);o+=a.length;});return out;
+}
+var TD=new TextDecoder(),TE=new TextEncoder();
+function txt(z,n){return TD.decode(z.files[n]);}
+function put(z,n,s){z.files[n]=TE.encode(s);}
+function x(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
+
+// ---------- Excel: ячейки ----------
+function colNum(c){var n=0;for(var i=0;i<c.length;i++)n=n*26+(c.charCodeAt(i)-64);return n;}
+function colName(n){var s="";while(n>0){var m=(n-1)%26;s=String.fromCharCode(65+m)+s;n=(n-m-1)/26;}return s;}
+function splitRef(r){var m=/^([A-Z]+)(\d+)$/.exec(r);return{c:m[1],r:+m[2]};}
+function setCell(sh,ref,val){
+  var p=splitRef(ref),rowRe=new RegExp('<row r="'+p.r+'"[^>]*?(?:/>|>[\\s\\S]*?</row>)'),m=rowRe.exec(sh);
+  var cell;
+  if(val==null||val==="")cell=null;
+  else if(typeof val==="number")cell='<v>'+val+'</v>';
+  else cell='<is><t xml:space="preserve">'+x(val)+'</t></is>';
+  if(!m){ // строки нет - добавить
+    var nr='<row r="'+p.r+'">'+(cell?mk(ref,null,val,cell):"")+'</row>',rows=/<row r="(\d+)"/g,mm,at=-1;
+    while((mm=rows.exec(sh)))if(+mm[1]>p.r){at=mm.index;break;}
+    if(at<0)at=sh.indexOf("</sheetData>");return sh.slice(0,at)+nr+sh.slice(at);
+  }
+  var row=m[0];if(/\/>$/.test(row)&&row.indexOf("</row>")<0)row=row.slice(0,-2)+"></row>";
+  var cRe=new RegExp('<c r="'+ref+'"([^>]*?)(?:/>|>[\\s\\S]*?</c>)'),cm=cRe.exec(row),nrow;
+  if(cm){var s=/\ss="(\d+)"/.exec(cm[1]);nrow=row.replace(cm[0],mk(ref,s?s[1]:null,val,cell));}
+  else{ var cs=/<c r="([A-Z]+)\d+"/g,c2,pos=-1;while((c2=cs.exec(row)))if(colNum(c2[1])>colNum(p.c)){pos=c2.index;break;}
+    if(pos<0)pos=row.lastIndexOf("</row>");nrow=row.slice(0,pos)+mk(ref,null,val,cell)+row.slice(pos);}
+  return sh.slice(0,m.index)+nrow+sh.slice(m.index+m[0].length);
+}
+function mk(ref,s,val,cell){var a='<c r="'+ref+'"'+(s?' s="'+s+'"':'');
+  if(!cell)return a+'/>';return a+(typeof val==="number"?'':' t="inlineStr"')+'>'+cell+'</c>';}
+
+// вставка строк: копии строки src вставляются начиная с at (как «Вставить скопированные строки» в Excel)
+function insertRows(z,sheet,at,count,src){
+  if(count<=0)return;
+  var sh=txt(z,sheet),sr=function(r){return r>=at?r+count:r;};
+  var shiftRefs=function(s){return s.replace(/(\$?)([A-Z]{1,3})(\$?)(\d+)(?![\d(])/g,function(all,d1,c,d2,r){return d1+c+d2+sr(+r);});};
+  var srcRow=new RegExp('<row r="'+src+'"[^>]*?(?:/>|>[\\s\\S]*?</row>)').exec(sh)[0];
+  var head=sh.slice(0,sh.indexOf("<sheetData")),body=sh.slice(sh.indexOf("<sheetData")),sd=body.slice(0,body.indexOf("</sheetData>")),tail=body.slice(body.indexOf("</sheetData>"));
+  var out=[],rr=/<row r="(\d+)"[^>]*?(?:\/>|>[\s\S]*?<\/row>)/g,m,opening=sd.slice(0,sd.indexOf(">")+1),done=false;
+  var copy=function(n){return srcRow.replace(/<row r="\d+"/,'<row r="'+n+'"').replace(/<c r="([A-Z]+)\d+"/g,'<c r="$1'+n+'"')
+    .replace(/(<c [^>]*?)\st="[^"]*"/g,"$1").replace(/<c ([^>]*?[^\/])>[\s\S]*?<\/c>/g,"<c $1/>");};
+  while((m=rr.exec(sd))){var r=+m[1];
+    if(!done&&r>=at){for(var k=0;k<count;k++)out.push(copy(at+k));done=true;}
+    var row=m[0];
+    if(r>=at)row=row.replace(/<row r="\d+"/,'<row r="'+(r+count)+'"').replace(/<c r="([A-Z]+)(\d+)"/g,function(a,c,n){return'<c r="'+c+(+n+count)+'"';});
+    row=row.replace(/<f>([^<]*)<\/f>/g,function(a,f){return"<f>"+shiftRefs(f)+"</f>";});
+    out.push(row);}
+  if(!done)for(var k2=0;k2<count;k2++)out.push(copy(at+k2));
+  // объединённые ячейки: сдвиг + копии объединений строки-образца
+  var extra=[];
+  tail=tail.replace(/<mergeCell ref="([^"]+)"\/>/g,function(a,ref){
+    var p=ref.split(":"),a1=splitRef(p[0]),b1=splitRef(p[1]||p[0]);
+    if(a1.r===src&&b1.r===src)for(var k=0;k<count;k++)extra.push('<mergeCell ref="'+a1.c+(at+k)+':'+b1.c+(at+k)+'"/>');
+    return'<mergeCell ref="'+shiftRefs(ref)+'"/>';});
+  if(extra.length)tail=tail.replace(/<mergeCells count="(\d+)">/,function(a,n){return'<mergeCells count="'+(+n+extra.length)+'">';}).replace("</mergeCells>",extra.join("")+"</mergeCells>");
+  tail=tail.replace(/sqref="([^"]+)"/g,function(a,s){return'sqref="'+shiftRefs(s)+'"';})
+           .replace(/<brk id="(\d+)"/g,function(a,id){return'<brk id="'+(+id>=at?+id+count:id)+'"';});
+  head=head.replace(/<dimension ref="([^"]+)"/,function(a,r){return'<dimension ref="'+shiftRefs(r)+'"';});
+  put(z,sheet,head+opening+out.join("")+tail);
+  // область печати и т.п.
+  var wb=txt(z,"xl/workbook.xml");
+  wb=wb.replace(/(<definedName[^>]*>)([^<]*)(<\/definedName>)/g,function(a,o,v,c){
+    v=v.replace(/\$(\d+):\$(\d+)/g,function(q,r1,r2){return"$"+sr(+r1)+":$"+sr(+r2);});
+    return o+shiftRefs(v)+c;});
+  put(z,"xl/workbook.xml",wb);
+}
+function recalc(z){var wb=txt(z,"xl/workbook.xml");
+  if(/<calcPr[^>]*\/>/.test(wb))wb=wb.replace(/<calcPr([^>]*)\/>/,function(a,b){return"<calcPr"+b.replace(/\sfullCalcOnLoad="[^"]*"/,"")+' fullCalcOnLoad="1"/>';});
+  else wb=wb.replace("</workbook>",'<calcPr fullCalcOnLoad="1"/></workbook>');put(z,"xl/workbook.xml",wb);}
+function sheetOf(z){return"xl/worksheets/sheet1.xml";}
+
+// ---------- общие ----------
+var MONTHS=["январь","февраль","март","апрель","май","июнь","июль","август","сентябрь","октябрь","ноябрь","декабрь"];
+function cap(s){return s?s.charAt(0).toUpperCase()+s.slice(1):s;}
+function shortFio(f){f=String(f||"").replace(/\s+/g," ").trim();if(!f)return"";var p=f.split(" ");
+  if(p.length>=3)return p[1].charAt(0)+". "+p[2].charAt(0)+". "+p[0];if(p.length===2)return p[1].charAt(0)+". "+p[0];return f;}
+function parseD(iso){var p=iso.split("-");return new Date(+p[0],+p[1]-1,+p[2]);}
+function ru(d){return("0"+d.getDate()).slice(-2)+"."+("0"+(d.getMonth()+1)).slice(-2)+"."+d.getFullYear();}
+function serial(d){return Math.round((Date.UTC(d.getFullYear(),d.getMonth(),d.getDate())-Date.UTC(1899,11,30))/86400000);}
+function num(v){var n=+String(v).replace(",",".");return isFinite(n)?n:0;}
+function fmtQ(q){return(Math.round(q*1000)/1000).toString().replace(".",",");}
+function safe(s){return String(s||"").replace(/[\\\/:*?"<>|]/g,"-").replace(/\s+/g," ").trim();}
+function tpl(D,k){if(!D.tpl||!D.tpl[k])throw new Error("В файле с компьютера нет шаблона. Сделайте файл заново в обновлённом Коробыче.");
+  var s=atob(D.tpl[k]),b=new Uint8Array(s.length);for(var i=0;i<s.length;i++)b[i]=s.charCodeAt(i);return b;}
+function S(D,k){return(D.set&&D.set[k])||"";}
+function sub(D,name){return(D.subs||[]).filter(function(s){return s.n===name;})[0]||{n:name,r:"",m:"",f:""};}
+function item(D,id,name){for(var i=0;i<D.items.length;i++)if(D.items[i][0]===id)return D.items[i];return[id,name,"",""];}
+var XLSX="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",DOCX="application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+var NONUM="";   // документы с телефона - без номера (номер ставит компьютер)
+
+// ---------- Требование-накладная ----------
+function makeTN(d,D){
+  return unzip(tpl(D,"tn")).then(function(z){
+    var sh0=sheetOf(z),dt=parseD(d.dt),yy=String(dt.getFullYear()).slice(-2),s=sub(D,d.podr),fioF,fioS,rk;
+    if(d.personal){fioF=d.fio;rk=d.rank;fioS=shortFio(fioF);}else{fioF=s.f||"";fioS=s.m||shortFio(fioF);rk=s.r||"";}
+    var lines=d.lines,extra=Math.max(0,lines.length-4);
+    insertRows(z,sh0,21,extra,20);
+    var sh=txt(z,sh0),set=function(r,v){sh=setCell(sh,r,v);};
+    set("CR1",NONUM);set("BN4",dt.getDate());set("BT4",cap(MONTHS[dt.getMonth()]));set("CP4",yy);
+    set("AB5",S(D,"S_UNIT"));set("AB6",S(D,d.stock==="СВО"?"S_TN_SENDER_SVO":"S_TN_SENDER_PPD"));set("AB7",d.podr);
+    set("N11",rk);set("AL11",fioS);set("CQ11",S(D,"S_TN_ALLOW_POS"));set("EF11",S(D,"S_TN_ALLOW_NAME"));
+    set("A"+(25+extra),S(D,"S_CHIEF_POS"));set("AD"+(25+extra),S(D,"S_CHIEF_NAME"));
+    set("BA"+(25+extra),S(D,"S_TN_RESP_POS"));set("CD"+(25+extra),S(D,"S_TN_RESP_NAME"));
+    lines.forEach(function(l,i){var it=item(D,l.id,l.name);set("A"+(18+i),it[1]);set("BA"+(18+i),it[2]);set("CH"+(18+i),num(l.qty));});
+    set("AE"+(28+extra),yy);set("CE"+(28+extra),yy);set("AE"+(32+extra),yy);
+    set("K"+(30+extra),rk);set("AT"+(30+extra),fioF);
+    put(z,sh0,sh);recalc(z);
+    return{name:"ТН (без номера) "+d.stock+" от "+ru(dt)+" "+safe(d.podr)+".xlsx",type:XLSX,data:zip(z)};
+  });
+}
+// ---------- Раздаточная ведомость ----------
+function makeRV(d,D){
+  return unzip(tpl(D,"rv")).then(function(z){
+    var sh0=sheetOf(z),dt=parseD(d.dt),nR=d.rcp.length;
+    if(nR>10)insertRows(z,sh0,31,nR-10,30);
+    var k=Math.max(nR,10),sh=txt(z,sh0),set=function(r,v){sh=setCell(sh,r,v);},cell=function(r,c,v){set(colName(c)+r,v);};
+    if(dt.getFullYear()!==2026)sh=sh.replace(/2026 г/g,dt.getFullYear()+" г");
+    set("K2",S(D,"S_COMMANDER"));
+    set("A7","Раздаточная (сдаточная) ведомость № "+NONUM);
+    set("A9","за "+MONTHS[dt.getMonth()]+" "+dt.getFullYear()+" г.");
+    set("B11",S(D,"S_UNIT"));set("D14",S(D,d.stock==="СВО"?"S_RV_DEPT_SVO":"S_RV_DEPT_PPD"));set("D15",S(D,"S_MOL"));
+    d.items.forEach(function(it,j){cell(20,4+j,item(D,it.id,it.name)[1]);cell(26,4+j,d.cat);});
+    for(var i=1;i<=k;i++)cell(27+i,1,i);
+    d.rcp.forEach(function(r,i){
+      var fio=d.personal?r.fio:(sub(D,r.podr).f||"");
+      cell(28+i,2,fio);cell(28+i,3,r.podr);
+      d.items.forEach(function(it,j){var q=num(r.q[j]);if(q)cell(28+i,4+j,q);});
+      cell(28+i,13,serial(dt));
+    });
+    set("C"+(31+k),S(D,"S_RV_ISSUER"));set("D"+(33+k),S(D,"S_RV_CHECK"));
+    put(z,sh0,sh);recalc(z);
+    return{name:"РВ (без номера) "+d.stock+" от "+ru(dt)+".xlsx",type:XLSX,data:zip(z)};
+  });
+}
+// ---------- Наряд на выдачу (Word) ----------
+function cellText(tc,t){
+  var p=/<w:p[ >][\s\S]*?<\/w:p>/.exec(tc);if(!p)return tc;
+  var para=p[0].replace(/<w:r[ >][\s\S]*?<\/w:r>/g,"");
+  var rpr=/<w:pPr>[\s\S]*?(<w:rPr>[\s\S]*?<\/w:rPr>)[\s\S]*?<\/w:pPr>/.exec(para),rp=rpr?rpr[1]:"";
+  para=para.replace(/<\/w:p>$/,'<w:r>'+rp+'<w:t xml:space="preserve">'+x(t)+'</w:t></w:r></w:p>');
+  return tc.replace(p[0],para);
+}
+function setRowCells(tr,vals){var i=0;return tr.replace(/<w:tc>[\s\S]*?<\/w:tc>/g,function(tc){var v=vals[i++];return v==null?tc:cellText(tc,v);});}
+function makeNV(d,D){
+  return unzip(tpl(D,"nv")).then(function(z){
+    var doc=txt(z,"word/document.xml"),dt=parseD(d.dt),un=parseD(d.until||d.dt);
+    var rep={"{НОМЕР}":NONUM,"{ДАТА}":ru(dt),"{ДЕЙСТВУЕТ}":ru(un),"{ОРГАН}":S(D,"S_NV_ORGAN"),"{НАЧ_ДОЛЖН}":S(D,"S_NV_CHIEF_POS"),
+      "{НАЧ_ЗВАНИЕ}":S(D,"S_NV_CHIEF_RANK"),"{НАЧ_ФИО}":S(D,"S_NV_CHIEF_NAME"),"{ЦЕЛЬ}":d.goal||S(D,"S_NV_GOAL"),
+      "{ОСНОВАНИЕ}":d.basis||S(D,"S_NV_BASIS"),"{ОТПРАВИТЕЛЬ}":S(D,"S_NV_SENDER"),"{ПОЛУЧАТЕЛЬ}":d.podr};
+    Object.keys(rep).forEach(function(k){doc=doc.split(k).join(x(rep[k]));});
+    var ti=doc.lastIndexOf("<w:tbl>"),te=doc.indexOf("</w:tbl>",ti)+8,tbl=doc.slice(ti,te);
+    var rows=tbl.match(/<w:tr[ >][\s\S]*?<\/w:tr>/g),tot=0,out=[];
+    d.lines.forEach(function(l,i){var it=item(D,l.id,l.name),q=num(l.qty);tot+=q;
+      out.push(setRowCells(rows[1],[String(i+1),it[1],it[3]||it[2],null,null,d.cat==="II"?"2":"1",fmtQ(q)]));});
+    var last=rows[rows.length-1],k=0;
+    last=last.replace(/<w:tc>[\s\S]*?<\/w:tc>/g,function(tc){k++;return k===6?cellText(tc,fmtQ(tot)):tc;});
+    var ntbl=tbl.replace(rows[1],out.join("")).replace(rows[rows.length-1],last);
+    doc=doc.slice(0,ti)+ntbl+doc.slice(te);
+    put(z,"word/document.xml",doc);
+    return{name:"Наряд (без номера) "+d.stock+" от "+ru(dt)+" "+safe(d.podr)+".docx",type:DOCX,data:zip(z)};
+  });
+}
+function make(d,D){return d.typ==="ТН"?makeTN(d,D):(d.typ==="РВ"?makeRV(d,D):makeNV(d,D));}
+return{make:make,_unzip:unzip,_zip:zip};
+})();
+</script>
+<script>
 "use strict";
 // ================= SHA-256 (как в Коробыче) =================
 var K256=new Uint32Array([0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2]);
@@ -347,7 +559,9 @@ function editor(){
       return'<div class="ln"><div class="row"><div class="grow">'+esc(l.name)+'<div class="hint" style="margin:0">'+esc(l.unit)+' · на складе <b class="'+(same>a?"low":"")+'">'+fmt(a)+'</b></div></div><input type="number" inputmode="decimal" min="0" data-q="'+j+'" value="'+esc(l.qty)+'"><button class="x" data-rm="'+j+'">✕</button></div></div>';}).join("")+'</div>'+
       '<button class="btn sec w" id="addl">＋ Добавить наименование</button>';
   }
-  h+='<div id="msg" class="hint" style="color:var(--red);margin-top:10px"></div><div class="row" style="margin-top:6px"><button class="btn red" id="del">Удалить</button><button class="btn grow" id="save">Сохранить черновик</button></div>';
+  h+='<div id="msg" class="hint" style="color:var(--red);margin-top:10px"></div><div class="row" style="margin-top:6px"><button class="btn red" id="del">Удалить</button><button class="btn grow" id="save">Сохранить черновик</button></div>'+
+    '<button class="btn sec w" id="mkfile" style="margin-top:8px">📄 Бланк '+(d.typ==="НВ"?"Word":"Excel")+' (без номера)</button>'+
+    '<div class="hint" style="margin-top:4px">Бланк как в Коробыче на компьютере, номер не ставится. Черновик при этом сохраняется.</div>';
   m.innerHTML=h;
   // события
   $("#back").onclick=function(){if(confirm("Выйти без сохранения изменений?")){ED=null;render();}};
@@ -369,6 +583,12 @@ function editor(){
   if($("#addr"))$("#addr").onclick=function(){pull();d.rcp.push({podr:"",fio:"",q:d.items.map(function(){return"";})});editor();};
   if($("#allr"))$("#allr").onclick=function(){pull();var have={};d.rcp.forEach(function(r){have[r.podr]=1;});D.subs.forEach(function(s){if(!have[s.n])d.rcp.push({podr:s.n,fio:"",q:d.items.map(function(){return"";})});});editor();};
   $("#del").onclick=function(){if(!confirm("Удалить этот черновик?"))return;DRAFTS=DRAFTS.filter(function(x){return x.id!==d.id;});saveDrafts();ED=null;render();toast("Черновик удалён");};
+  $("#mkfile").onclick=function(){pull();var err=validate(d);if(err){$("#msg").textContent=err;return;}
+    if(typeof DecompressionStream==="undefined"){$("#msg").textContent="Этот браузер не умеет делать файлы Excel/Word. Обновите телефон (iOS 16.4 и новее) или Chrome.";return;}
+    d.sent=false;var i=-1;DRAFTS.forEach(function(x,k){if(x.id===d.id)i=k;});if(i>=0)DRAFTS[i]=JSON.parse(JSON.stringify(d));else DRAFTS.unshift(JSON.parse(JSON.stringify(d)));saveDrafts();
+    var b=this;b.disabled=true;b.textContent="Делаю бланк…";$("#msg").textContent="";
+    DocGen.make(d,D).then(function(r){b.disabled=false;b.textContent="📄 Бланк "+(d.typ==="НВ"?"Word":"Excel")+" (без номера)";giveFile(r);})
+      .catch(function(e){b.disabled=false;b.textContent="📄 Бланк "+(d.typ==="НВ"?"Word":"Excel")+" (без номера)";$("#msg").textContent="Не удалось сделать бланк: "+(e&&e.message||e);});};
   $("#save").onclick=function(){pull();var err=validate(d);if(err){$("#msg").textContent=err;return;}
     d.sent=false;var i=-1;DRAFTS.forEach(function(x,k){if(x.id===d.id)i=k;});if(i>=0)DRAFTS[i]=d;else DRAFTS.unshift(d);saveDrafts();ED=null;render();toast("Черновик сохранён 👍");};
   function pull(){
@@ -431,6 +651,14 @@ function sendAll(){
   }else{download(text,name);mark();}
 }
 var PIN_CACHE=null;
+function giveFile(r){
+  var blob=new Blob([r.data],{type:r.type}),file=null;try{file=new File([blob],r.name,{type:r.type});}catch(e){}
+  if(file&&navigator.canShare&&navigator.canShare({files:[file]})){
+    navigator.share({files:[file],title:r.name}).then(function(){toast("Бланк готов 👍");}).catch(function(e){if(e&&e.name==="AbortError")return;dl();});
+  }else dl();
+  function dl(){var a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=r.name;document.body.appendChild(a);a.click();
+    setTimeout(function(){URL.revokeObjectURL(a.href);a.remove();},3000);toast("Сохранено в «Загрузки»: "+r.name);}
+}
 function download(text,name){var a=document.createElement("a");a.href=URL.createObjectURL(new Blob([text],{type:"text/plain"}));a.download=name;document.body.appendChild(a);a.click();
   setTimeout(function(){URL.revokeObjectURL(a.href);a.remove();},2000);toast("Файл сохранён в «Загрузки»: "+name);}
 function showInfo(){
